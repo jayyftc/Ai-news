@@ -1,6 +1,7 @@
 """AI news alerts on Telegram. Python standard library only."""
 import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -13,6 +14,10 @@ YT = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
 
 # Add or remove sources here. Order = priority.
 FEEDS = {
+    "Hackathon": GNEWS.format("AI+hackathon+India+prize"),
+    "Grant/Credits": GNEWS.format("AI+startup+grant+OR+%22free+credits%22+apply"),
+    "Contest": GNEWS.format("AI+challenge+OR+competition+prize+money+apply"),
+    "Creator earning": GNEWS.format("AI+creator+program+monetization+launch"),
     "OpenAI": "https://openai.com/news/rss.xml",
     "Google DeepMind": "https://deepmind.google/blog/rss.xml",
     "Hugging Face": "https://huggingface.co/blog/feed.xml",
@@ -25,6 +30,12 @@ FEEDS = {
     "YouTube Two Minute Papers": YT.format("UCbfYPyITQ-7l4upoX8nvctg"),
 }
 
+# Titles containing these are skipped (noise and likely scams).
+BLOCK = ["stock", "shares", "opinion", "top 10", "price target", "market size",
+         "guaranteed", "get rich", "earn lakhs", "daily income", "casino", "betting"]
+# Titles matching this get a money tag and are sent first.
+MONEY = re.compile(r"\b(hackathon|prize|grant|bounty|contest|free credits|fellowship|"
+                   r"monetization|creator (fund|program))\b", re.I)
 SEEN_FILE = "seen.json"
 MAX_PER_RUN = 15
 PER_SOURCE = 3
@@ -65,9 +76,25 @@ def fetch(url):
         return r.read()
 
 
+def words(title):
+    # Google News adds " - Publisher" at the end.
+    title = title.rsplit(" - ", 1)[0].lower()
+    return set(re.findall(r"\w+", title))
+
+
+def duplicate(title, old):
+    w = words(title)
+    return any(w and len(w & o) / len(w | o) >= 0.5 for o in old)
+
+
+def blocked(title):
+    return any(re.search(rf"\b{re.escape(b)}\b", title, re.I) for b in BLOCK)
+
+
 def collect(seen, fetcher=fetch):
     cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
     fresh, used = [], set(seen)
+    titles = [words(x[2:]) for x in seen if x.startswith("t:")]
     for name, url in FEEDS.items():
         try:
             items = parse_feed(fetcher(url))
@@ -78,12 +105,16 @@ def collect(seen, fetcher=fetch):
         for title, link, date in items:
             if link in used or (date and date < cutoff):
                 continue
+            if blocked(title) or duplicate(title, titles):
+                continue
+            titles.append(words(title))
             fresh.append((name, title, link))
             used.add(link)
             count += 1
             if count == PER_SOURCE:
                 break
         print(f"OK {name}: {count} new")
+    fresh.sort(key=lambda x: not MONEY.search(x[1]))  # money items first
     return fresh[:MAX_PER_RUN]
 
 
@@ -101,12 +132,13 @@ def main():
         seen = []
     try:
         for name, title, link in collect(seen):
-            send(token, chat_id, f"[{name}] {title}\n{link}")
-            seen.append(link)
+            tag = "💰 " if MONEY.search(title) else ""
+            send(token, chat_id, f"{tag}[{name}] {title}\n{link}")
+            seen += [link, "t:" + title]
             time.sleep(1.5)
     finally:
         with open(SEEN_FILE, "w") as f:
-            json.dump(seen[-3000:], f)
+            json.dump(seen[-4000:], f)
 
 
 if __name__ == "__main__":
